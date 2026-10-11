@@ -9,6 +9,233 @@ const SERA_TOKENS = parseInt(process.env.SERA_MAX_TOKENS || "2000", 10);
 const SERA_TIMEOUT_MS = parseInt(process.env.SERA_TIMEOUT_MS || "300000", 10);
 const WHISPER_MODEL = process.env.WHISPER_MODEL_NAME || "whisper";
 
+const GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions";
+const GROQ_MODEL = process.env.GROQ_MODEL_NAME || "llama-3.2-3b-preview";
+const GROQ_VISION_MODEL = process.env.GROQ_VISION_MODEL || "llama-3.2-11b-vision-preview";
+
+async function callGroqChat(
+  systemPrompt: string,
+  userMessage: string,
+  options: {
+    temperature?: number;
+    max_tokens?: number;
+    format?: "json" | null;
+    retries?: number;
+    timeoutMs?: number;
+  } = {}
+): Promise<string> {
+  const {
+    temperature = SERA_TEMP,
+    max_tokens = SERA_TOKENS,
+    format = null,
+    retries = 1,
+    timeoutMs = 60000,
+  } = options;
+
+  const body: Record<string, unknown> = {
+    model: GROQ_MODEL,
+    messages: [
+      { role: "system", content: systemPrompt },
+      { role: "user", content: userMessage },
+    ],
+    temperature,
+    max_tokens,
+  };
+
+  if (format === "json") {
+    body.response_format = { type: "json_object" };
+  }
+
+  let lastError: Error | null = null;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const response = await fetch(GROQ_API_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+
+      if (!response.ok) {
+        throw new Error(`Groq returned ${response.status}: ${await response.text()}`);
+      }
+
+      const data = await response.json();
+      const text = data.choices?.[0]?.message?.content?.trim() || "";
+      if (!text) throw new Error("Groq returned empty response");
+      return text;
+    } catch (err) {
+      lastError = err as Error;
+      if (attempt < retries) {
+        await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+      }
+    }
+  }
+
+  console.error("[Sera/Groq] Call failed:", lastError);
+  throw lastError || new Error("Groq is currently unavailable.");
+}
+
+async function callGroqVision(
+  systemPrompt: string,
+  userMessage: string,
+  images: string[],
+  options: {
+    temperature?: number;
+    max_tokens?: number;
+    format?: "json" | null;
+    timeoutMs?: number;
+  } = {}
+): Promise<string> {
+  const {
+    temperature = 0.2,
+    max_tokens = 800,
+    format = "json",
+    timeoutMs = 60000,
+  } = options;
+
+  const content: Array<Record<string, unknown>> = [
+    { type: "text", text: userMessage },
+  ];
+
+  for (const img of images) {
+    const dataUrl = img.startsWith("data:")
+      ? img
+      : `data:image/jpeg;base64,${img}`;
+    content.push({
+      type: "image_url",
+      image_url: { url: dataUrl },
+    });
+  }
+
+  const body: Record<string, unknown> = {
+    model: GROQ_VISION_MODEL,
+    messages: [
+      { role: "system", content: systemPrompt },
+      { role: "user", content },
+    ],
+    temperature,
+    max_tokens,
+  };
+
+  if (format === "json") {
+    body.response_format = { type: "json_object" };
+  }
+
+  const response = await fetch(GROQ_API_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+
+  if (!response.ok) {
+    throw new Error(`Groq Vision returned ${response.status}: ${await response.text()}`);
+  }
+
+  const data = await response.json();
+  const text = data.choices?.[0]?.message?.content?.trim() || "";
+  if (!text) throw new Error("Groq Vision returned empty response");
+  return text;
+}
+
+async function* streamGroqChat(
+  systemPrompt: string,
+  userMessage: string,
+  options: {
+    temperature?: number;
+    max_tokens?: number;
+  } = {}
+): AsyncGenerator<string, string, void> {
+  const { temperature = 0.7, max_tokens = 220 } = options;
+
+  const response = await fetch(GROQ_API_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
+    },
+    body: JSON.stringify({
+      model: GROQ_MODEL,
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userMessage },
+      ],
+      stream: true,
+      temperature,
+      max_tokens,
+    }),
+    signal: AbortSignal.timeout(60000),
+  });
+
+  if (!response.ok) {
+    throw new Error(`Groq stream returned ${response.status}: ${await response.text()}`);
+  }
+
+  if (!response.body) {
+    throw new Error("Groq stream unavailable");
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let full = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() || "";
+
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith(":")) continue;
+      if (trimmed === "data: [DONE]") continue;
+
+      if (trimmed.startsWith("data: ")) {
+        try {
+          const json = JSON.parse(trimmed.slice(6));
+          const delta = json.choices?.[0]?.delta?.content || "";
+          if (delta) {
+            full += delta;
+            yield delta;
+          }
+        } catch {
+          // ignore incomplete chunk
+        }
+      }
+    }
+  }
+
+  if (buffer.trim().startsWith("data: ") && buffer.trim() !== "data: [DONE]") {
+    try {
+      const json = JSON.parse(buffer.trim().slice(6));
+      const delta = json.choices?.[0]?.delta?.content || "";
+      if (delta) {
+        full += delta;
+        yield delta;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  if (!full.trim()) {
+    throw new Error("Groq returned empty response");
+  }
+
+  return full.trim();
+}
+
+
 export type SeraCallContext = {
   persona?: string | null;
   afterDark?: boolean;
@@ -52,6 +279,17 @@ export async function callSera(
   } = options;
 
   const enrichedSystem = withPersonaAndTime(systemPrompt, { persona, afterDark });
+
+  if (process.env.GROQ_API_KEY) {
+    return callGroqChat(enrichedSystem, userMessage, {
+      temperature,
+      max_tokens,
+      format,
+      retries,
+      timeoutMs: Math.min(timeoutMs, 60000),
+    });
+  }
+
 
   const body: Record<string, unknown> = {
     model: SERA_MODEL,
@@ -137,6 +375,11 @@ export async function callSeraVision(
     timeoutMs = SERA_TIMEOUT_MS,
     model = process.env.SERA_VISION_MODEL || SERA_MODEL,
   } = options;
+
+  if (process.env.GROQ_API_KEY) {
+    return callGroqVision(systemPrompt, userMessage, images, options);
+  }
+
 
   const body: Record<string, unknown> = {
     model,
@@ -299,6 +542,9 @@ export function parseSeraJSON<T = unknown>(raw: string): T {
 }
 
 export async function isSeraOnline(): Promise<boolean> {
+  if (process.env.GROQ_API_KEY) {
+    return true;
+  }
   try {
     const res = await fetch(`${SERA_BASE_URL}/api/tags`, {
       signal: AbortSignal.timeout(5000),
@@ -559,6 +805,14 @@ export async function* streamChatWithSera(
   const max_tokens = simple ? 60 : 220;
   const system = withPersonaAndTime(PROMPTS.ASSISTANT, context);
 
+  if (process.env.GROQ_API_KEY) {
+    return yield* streamGroqChat(system, userMessage, {
+      temperature: simple ? 0.7 : 0.75,
+      max_tokens,
+    });
+  }
+
+
   const response = await fetch(`${SERA_BASE_URL}/api/chat`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -643,6 +897,9 @@ export async function* streamChatWithSera(
 
 /** Tiny warm-up so the first real chat/quiz is less likely to cold-load. */
 export async function warmSeraModel(): Promise<{ ok: boolean; model: string }> {
+  if (process.env.GROQ_API_KEY) {
+    return { ok: true, model: GROQ_MODEL };
+  }
   try {
     const response = await fetch(`${SERA_BASE_URL}/api/generate`, {
       method: "POST",

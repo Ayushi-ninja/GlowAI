@@ -14,6 +14,9 @@ const requiredEnvSchema = z.object({
 const optionalEnvSchema = z.object({
   SERA_OLLAMA_BASE_URL: z.string().url().default("http://localhost:11434"),
   SERA_MODEL_NAME: z.string().default("sera"),
+  GROQ_API_KEY: z.string().optional(),
+  GROQ_MODEL_NAME: z.string().default("llama-3.2-3b-preview"),
+  GROQ_VISION_MODEL: z.string().default("llama-3.2-11b-vision-preview"),
   SERA_MAX_TOKENS: z.coerce.number().int().min(64).max(4096).default(2000),
   SERA_TEMPERATURE: z.coerce.number().min(0).max(2).default(0.7),
   NYKAA_AFFILIATE_TAG: z.string().optional(),
