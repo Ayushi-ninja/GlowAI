@@ -1,0 +1,7 @@
+"$schema" = "https://open-api.netlify.com/netlify.schema.json"
+
+[build]
+  base = "/"
+  # CLI draft deploys can reach this step without installed dependencies.
+  command = "(test -x node_modules/.bin/next || npm ci --include=dev) && npm run build"
+  publish = ".next"
