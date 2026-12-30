@@ -5,3 +5,9 @@
   # CLI draft deploys can reach this step without installed dependencies.
   command = "(test -x node_modules/.bin/next || npm ci --include=dev) && npm run build"
   publish = ".next"
+
+[build.environment]
+  # These are marked secret in Netlify but are not: NEXT_PUBLIC_* values ship to
+  # the browser by design, and SERA_* are plain settings whose values (such as
+  # "sera") appear throughout the code. Never add real credentials to this list.
+  SECRETS_SCAN_OMIT_KEYS = "NEXT_PUBLIC_APP_URL,NEXT_PUBLIC_POSTHOG_HOST,NEXT_PUBLIC_POSTHOG_KEY,NEXT_PUBLIC_PRO_PRICE_ANNUAL,NEXT_PUBLIC_PRO_PRICE_MONTHLY,NEXT_PUBLIC_SUPABASE_ANON_KEY,NEXT_PUBLIC_SUPABASE_URL,SERA_MAX_TOKENS,SERA_MODEL_NAME,SERA_OLLAMA_BASE_URL,SERA_TIMEOUT_MS"
